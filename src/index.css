@@ -1,0 +1,126 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-navy: #011C4A;
+  --color-electric: #0064FE;
+  --color-signal: #FF9C00;
+  --color-lightning: #FF6500;
+  --color-ice: #F3F6FB;
+
+  --font-sans: "Inter", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+  --font-display: "Space Grotesk", "Inter", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-hindi: "Noto Sans Devanagari", "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #011C4A;
+    background-color: #FFFFFF;
+    scroll-behavior: smooth;
+  }
+
+  html.dark {
+    color: #F1F5F9;
+    background-color: #020B1E;
+    color-scheme: dark;
+  }
+
+  :where(h1, h2, h3, h4) {
+    font-family: var(--font-display);
+    letter-spacing: -0.02em;
+    color: #011C4A;
+    text-wrap: balance;
+  }
+
+  html.dark :where(h1, h2, h3, h4) {
+    color: #F8FAFC;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #0064FE;
+    outline-offset: 2px;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-hindi {
+  font-family: var(--font-hindi);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+html.dark .logo-dark-adaptive {
+  filter:
+    drop-shadow(1px 0 0 rgba(255, 255, 255, 0.96))
+    drop-shadow(-1px 0 0 rgba(255, 255, 255, 0.96))
+    drop-shadow(0 1px 0 rgba(255, 255, 255, 0.96))
+    drop-shadow(0 -1px 0 rgba(255, 255, 255, 0.96))
+    drop-shadow(0 0 10px rgba(255, 255, 255, 0.35))
+    drop-shadow(0 0 14px rgba(59, 130, 246, 0.55));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Keep Leaflet panes neatly layered under sticky site header */
+.leaflet-container {
+  z-index: 1;
+  font-family: var(--font-sans);
+}
+
+.leaflet-pane,
+.leaflet-top,
+.leaflet-bottom {
+  z-index: 5;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 12px;
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 12px 28px rgba(1, 28, 74, 0.22);
+}
+
+html.dark .leaflet-popup-content-wrapper,
+html.dark .leaflet-popup-tip {
+  background-color: #071636;
+  color: #F8FAFC;
+  border: 1px solid rgba(30, 58, 115, 0.9);
+}
+
+.leaflet-popup-content {
+  margin: 0;
+}
+
+.leaflet-control-attribution {
+  font-size: 10px !important;
+  background: rgba(255, 255, 255, 0.85) !important;
+  color: #475569 !important;
+}
+
+html.dark .leaflet-control-attribution {
+  background: rgba(4, 18, 46, 0.85) !important;
+  color: #94A3B8 !important;
+}
+
+html.dark .leaflet-control-attribution a {
+  color: #60A5FA !important;
+}

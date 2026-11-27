@@ -1,0 +1,399 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'dileswarpatel412@gmail.com';
+    }
+    function userRole() {
+      return get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role;
+    }
+    function hasRoleDoc() {
+      return exists(/databases/$(database)/documents/roles/$(request.auth.uid));
+    }
+    function isAdmin() {
+      return isBootstrapAdmin() || (isVerifiedUser() && hasRoleDoc() && userRole() == 'admin');
+    }
+    function isVerifier() {
+      return isAdmin() || (isVerifiedUser() && hasRoleDoc() && userRole() == 'verifier');
+    }
+    function isFieldTeam() {
+      return isAdmin() || (isVerifiedUser() && hasRoleDoc() && (userRole() == 'field_team' || userRole() == 'verifier'));
+    }
+
+    // Validation Helpers
+    function isValidEvidencePhoto(photo) {
+      return photo is map
+        && photo.keys().hasAll(['dataUrl', 'capturedAt', 'source'])
+        && photo.keys().hasOnly(['dataUrl', 'capturedAt', 'source', 'caption'])
+        && photo.dataUrl is string && photo.dataUrl.size() >= 5 && photo.dataUrl.size() <= 260000
+        && photo.capturedAt is string && photo.capturedAt.size() <= 40
+        && photo.source in ['live_camera', 'file_upload', 'demo_sample']
+        && (!('caption' in photo) || (photo.caption is string && photo.caption.size() <= 200));
+    }
+
+    function isValidCoordinates(coords) {
+      return coords is map
+        && coords.keys().hasAll(['xPct', 'yPct', 'demoLat', 'demoLng'])
+        && coords.keys().hasOnly(['xPct', 'yPct', 'demoLat', 'demoLng'])
+        && coords.xPct is number && coords.xPct >= 0 && coords.xPct <= 100
+        && coords.yPct is number && coords.yPct >= 0 && coords.yPct <= 100
+        && coords.demoLat is number && coords.demoLat >= -90 && coords.demoLat <= 90
+        && coords.demoLng is number && coords.demoLng >= -180 && coords.demoLng <= 180;
+    }
+
+    function isValidChecklist(cl) {
+      return cl is map
+        && cl.keys().hasAll(['perimeterCordoned', 'visualHazardDocumented', 'publicDistanceMaintained', 'utilityAuthorityNotified'])
+        && cl.keys().hasOnly(['perimeterCordoned', 'visualHazardDocumented', 'publicDistanceMaintained', 'utilityAuthorityNotified'])
+        && cl.perimeterCordoned is bool
+        && cl.visualHazardDocumented is bool
+        && cl.publicDistanceMaintained is bool
+        && cl.utilityAuthorityNotified is bool;
+    }
+
+    function isValidVerificationRecord(vr) {
+      return vr is map
+        && vr.keys().hasAll(['verifierName', 'verifierBadgeId', 'verifiedAt', 'verificationNotes'])
+        && vr.keys().hasOnly(['verifierName', 'verifierBadgeId', 'verifiedAt', 'verificationNotes'])
+        && vr.verifierName is string && vr.verifierName.size() >= 2 && vr.verifierName.size() <= 100
+        && vr.verifierBadgeId is string && vr.verifierBadgeId.size() >= 3 && vr.verifierBadgeId.size() <= 40
+        && vr.verifiedAt is string && vr.verifiedAt.size() <= 40
+        && vr.verificationNotes is string && vr.verificationNotes.size() <= 500;
+    }
+
+    function isValidCitizenFeedback(fb) {
+      return fb is map
+        && fb.keys().hasAll(['rating', 'submittedAt'])
+        && fb.keys().hasOnly(['rating', 'comment', 'submittedAt', 'authorUid'])
+        && fb.rating is number && fb.rating >= 1 && fb.rating <= 5
+        && fb.submittedAt is string && fb.submittedAt.size() <= 40
+        && (!('comment' in fb) || (fb.comment is string && fb.comment.size() <= 300))
+        && (!('authorUid' in fb) || (fb.authorUid is string && fb.authorUid.size() <= 128));
+    }
+
+    function isValidAiTriageSummary(ai) {
+      return ai is map
+        && ai.keys().hasAll(['suggestedCategory', 'suggestedSeverity', 'isElectricalHazard', 'isBlurryOrUnclear', 'safetyAdviceEn'])
+        && ai.keys().hasOnly(['suggestedCategory', 'suggestedSeverity', 'isElectricalHazard', 'isBlurryOrUnclear', 'qualityWarning', 'confidence', 'safetyAdviceEn', 'safetyAdviceHi', 'analyzedAt'])
+        && ai.suggestedCategory in ['broken_wire', 'transformer_fault', 'waterlogging_electrical', 'exposed_sparking_cable', 'damaged_pole']
+        && ai.suggestedSeverity in ['critical', 'high', 'medium', 'low']
+        && ai.isElectricalHazard is bool
+        && ai.isBlurryOrUnclear is bool
+        && ai.safetyAdviceEn is string && ai.safetyAdviceEn.size() <= 500;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll([
+          'id', 'trackingCode', 'reporterUid', 'category', 'severity', 'status',
+          'state', 'city', 'zone', 'landmark', 'coordinates', 'description',
+          'distanceObservedMeters', 'reportedAt', 'createdAt', 'updatedAt',
+          'timeline', 'citizenPiiProtected', 'isDemoData'
+        ])
+        && data.keys().hasOnly([
+          'id', 'trackingCode', 'reporterUid', 'category', 'severity', 'status',
+          'state', 'city', 'pinCode', 'zone', 'landmark', 'assetId', 'locationSource',
+          'coordinates', 'description', 'distanceObservedMeters', 'beforePhoto', 'afterPhoto',
+          'aiTriageSummary', 'categoryVerifiedBySolver', 'estimatedResolutionTime',
+          'solverAdvisoryNote', 'duplicateConfirmations', 'slaDueAt', 'assignedTeamId',
+          'fieldChecklist', 'fieldNotes', 'verificationRecord', 'citizenFeedback',
+          'timeline', 'reportedAt', 'createdAt', 'updatedAt', 'citizenPiiProtected', 'isDemoData'
+        ])
+        && isValidId(data.id)
+        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32
+        && isValidId(data.reporterUid)
+        && data.category in ['broken_wire', 'transformer_fault', 'waterlogging_electrical', 'exposed_sparking_cable', 'damaged_pole']
+        && data.severity in ['critical', 'high', 'medium', 'low']
+        && data.status in ['submitted', 'triaged', 'dispatched', 'field_cleared_pending_verification', 'resolved']
+        && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 6))
+        && data.zone is string && data.zone.size() >= 2 && data.zone.size() <= 120
+        && data.landmark is string && data.landmark.size() >= 3 && data.landmark.size() <= 200
+        && (!('assetId' in data) || (data.assetId is string && data.assetId.size() <= 64))
+        && (!('locationSource' in data) || (data.locationSource in ['manual', 'pincode', 'gps', 'pilot_preset', 'qr_asset', 'whatsapp_bot']))
+        && isValidCoordinates(data.coordinates)
+        && data.description is string && data.description.size() >= 10 && data.description.size() <= 1000
+        && data.distanceObservedMeters is number && data.distanceObservedMeters >= 10 && data.distanceObservedMeters <= 1000
+        && (!('beforePhoto' in data) || isValidEvidencePhoto(data.beforePhoto))
+        && (!('afterPhoto' in data) || isValidEvidencePhoto(data.afterPhoto))
+        && (!('aiTriageSummary' in data) || isValidAiTriageSummary(data.aiTriageSummary))
+        && (!('categoryVerifiedBySolver' in data) || data.categoryVerifiedBySolver is bool)
+        && (!('estimatedResolutionTime' in data) || (data.estimatedResolutionTime is string && data.estimatedResolutionTime.size() <= 80))
+        && (!('solverAdvisoryNote' in data) || (data.solverAdvisoryNote is string && data.solverAdvisoryNote.size() <= 400))
+        && (!('duplicateConfirmations' in data) || (data.duplicateConfirmations is number && data.duplicateConfirmations >= 0 && data.duplicateConfirmations <= 10000))
+        && (!('slaDueAt' in data) || (data.slaDueAt is string && data.slaDueAt.size() <= 40))
+        && (!('assignedTeamId' in data) || (data.assignedTeamId is string && data.assignedTeamId.size() <= 64))
+        && (!('fieldChecklist' in data) || isValidChecklist(data.fieldChecklist))
+        && (!('fieldNotes' in data) || (data.fieldNotes is string && data.fieldNotes.size() <= 600))
+        && (!('verificationRecord' in data) || isValidVerificationRecord(data.verificationRecord))
+        && (!('citizenFeedback' in data) || isValidCitizenFeedback(data.citizenFeedback))
+        && data.timeline is list && data.timeline.size() >= 1 && data.timeline.size() <= 30 && data.timeline[0] is map
+        && data.reportedAt is string && data.reportedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.citizenPiiProtected == true
+        && data.isDemoData is bool;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'id', 'reportId', 'authorUid', 'trackingCode', 'kind', 'title', 'message',
+          'category', 'severity', 'status', 'state', 'city', 'zone', 'landmark',
+          'safeDistanceMeters', 'citizenPiiProtected', 'createdAt', 'createdAtIso'
+        ])
+        && data.keys().hasOnly([
+          'id', 'reportId', 'authorUid', 'trackingCode', 'kind', 'title', 'message',
+          'category', 'categoryVerifiedBySolver', 'severity', 'status', 'state', 'city',
+          'zone', 'landmark', 'safeDistanceMeters', 'estimatedResolutionTime',
+          'hazardPhoto', 'proofPhoto', 'citizenPiiProtected', 'createdAt', 'createdAtIso'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.reportId)
+        && isValidId(data.authorUid)
+        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32
+        && data.kind in ['hazard_reported', 'crew_eta_update', 'field_cleared', 'problem_solved']
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.message is string && data.message.size() >= 5 && data.message.size() <= 600
+        && data.category in ['broken_wire', 'transformer_fault', 'waterlogging_electrical', 'exposed_sparking_cable', 'damaged_pole']
+        && (!('categoryVerifiedBySolver' in data) || data.categoryVerifiedBySolver is bool)
+        && data.severity in ['critical', 'high', 'medium', 'low']
+        && data.status in ['submitted', 'triaged', 'dispatched', 'field_cleared_pending_verification', 'resolved']
+        && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && data.zone is string && data.zone.size() >= 2 && data.zone.size() <= 120
+        && data.landmark is string && data.landmark.size() >= 3 && data.landmark.size() <= 200
+        && data.safeDistanceMeters is number && data.safeDistanceMeters >= 5 && data.safeDistanceMeters <= 100
+        && (!('estimatedResolutionTime' in data) || (data.estimatedResolutionTime is string && data.estimatedResolutionTime.size() <= 80))
+        && (!('hazardPhoto' in data) || isValidEvidencePhoto(data.hazardPhoto))
+        && (!('proofPhoto' in data) || isValidEvidencePhoto(data.proofPhoto))
+        && data.citizenPiiProtected == true
+        && data.createdAt is timestamp
+        && data.createdAtIso is string && data.createdAtIso.size() <= 40;
+    }
+
+    function isValidRoleDoc(data) {
+      return data.keys().hasAll(['uid', 'role', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'role', 'displayName', 'badgeId', 'assignedUnitId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.role in ['citizen', 'field_team', 'verifier', 'admin']
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('badgeId' in data) || (data.badgeId is string && data.badgeId.size() <= 40))
+        && (!('assignedUnitId' in data) || (data.assignedUnitId is string && data.assignedUnitId.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['ownerUid', 'city', 'webPushEnabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'city', 'zone', 'webPushEnabled', 'telegramOptInLabel', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerUid)
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && (!('zone' in data) || (data.zone is string && data.zone.size() <= 120))
+        && data.webPushEnabled is bool
+        && (!('telegramOptInLabel' in data) || (data.telegramOptInLabel is string && data.telegramOptInLabel.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAsset(data) {
+      return data.keys().hasAll(['assetId', 'ownerUid', 'assetType', 'city', 'zone', 'landmark', 'lat', 'lng', 'faultCount', 'citizenPiiProtected', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['assetId', 'ownerUid', 'assetType', 'city', 'zone', 'landmark', 'lat', 'lng', 'faultCount', 'citizenPiiProtected', 'createdAt', 'updatedAt'])
+        && isValidId(data.assetId)
+        && isValidId(data.ownerUid)
+        && data.assetType in ['pole', 'transformer', 'feeder_pillar', 'streetlight']
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && data.zone is string && data.zone.size() >= 2 && data.zone.size() <= 120
+        && data.landmark is string && data.landmark.size() >= 3 && data.landmark.size() <= 200
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && data.faultCount is number && data.faultCount >= 0 && data.faultCount <= 10000
+        && data.citizenPiiProtected == true
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Reports Collection (Public PII-Free Hazard Feed + Tiered RBAC Writes)
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && existing().citizenPiiProtected == true;
+      allow list: if resource.data.citizenPiiProtected == true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().id == reportId
+        && incoming().reporterUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().status == 'submitted' || isAdmin());
+
+      allow update: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().id == existing().id
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Admin full operations override
+          isAdmin()
+          || (
+            // Non-admin actions only while not yet resolved, except citizen feedback
+            existing().status != 'resolved' && (
+              // Action A: Citizen +1 Duplicate Sighting Confirmation
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['duplicateConfirmations', 'timeline', 'updatedAt'])
+                && incoming().duplicateConfirmations == (('duplicateConfirmations' in existing() ? existing().duplicateConfirmations : 0) + 1)
+              )
+              ||
+              // Action B: Field Team assessment & clearance (cannot resolve directly!)
+              (
+                isFieldTeam()
+                && incoming().status != 'resolved'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'category', 'categoryVerifiedBySolver', 'estimatedResolutionTime',
+                  'solverAdvisoryNote', 'assignedTeamId', 'status', 'fieldChecklist',
+                  'fieldNotes', 'afterPhoto', 'timeline', 'updatedAt'
+                ])
+              )
+              ||
+              // Action C: Authorized Verifier closing cleared report
+              (
+                isVerifier()
+                && existing().status == 'field_cleared_pending_verification'
+                && incoming().status == 'resolved'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'verificationRecord', 'timeline', 'updatedAt'])
+              )
+            )
+          )
+          ||
+          // Action D: Citizen post-resolution feedback ("Fix sahi laga?")
+          (
+            existing().status == 'resolved'
+            && !('citizenFeedback' in existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['citizenFeedback', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // 2. Local Area Notifications Collection (PII-Free Neighborhood Alerts)
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && existing().citizenPiiProtected == true;
+      allow list: if resource.data.citizenPiiProtected == true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(notifId)
+        && isValidNotification(incoming())
+        && incoming().id == notifId
+        && incoming().authorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/reports/$(incoming().reportId));
+
+      allow update, delete: if isAdmin() && isValidId(notifId);
+    }
+
+    // 3. RBAC Roles Collection (Strictly Owner Read or Admin Read/Write)
+    match /roles/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isBootstrapAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidRoleDoc(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (request.auth.uid == userId && incoming().role == 'citizen')
+        );
+
+      allow update: if isAdmin()
+        && isValidId(userId)
+        && isValidRoleDoc(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // 4. Area Alert Subscriptions (Strictly Owner-Private)
+    match /subscriptions/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidSubscription(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidSubscription(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['city', 'zone', 'webPushEnabled', 'telegramOptInLabel', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+    }
+
+    // 5. QR-Tagged Pole & Transformer Assets (Public Read, Verified Update)
+    match /assets/{assetId} {
+      allow get: if isValidId(assetId) && existing().citizenPiiProtected == true;
+      allow list: if resource.data.citizenPiiProtected == true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(assetId)
+        && isValidAsset(incoming())
+        && incoming().assetId == assetId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(assetId)
+        && isValidAsset(incoming())
+        && incoming().assetId == existing().assetId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['faultCount', 'updatedAt'])
+            && incoming().faultCount == existing().faultCount + 1
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(assetId);
+    }
+  }
+}
