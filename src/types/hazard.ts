@@ -83,6 +83,15 @@ export interface EvidencePhoto {
   caption?: string;
 }
 
+export type ReportSyncStatus =
+  | 'pending'
+  | 'syncing'
+  | 'synced'
+  | 'failed'
+  | 'queued_offline';
+
+export type ReportSyncTarget = 'firestore' | 'server_intake' | 'local_only';
+
 export interface HazardReport {
   id: string;
   trackingCode: string;
@@ -129,6 +138,11 @@ export interface HazardReport {
   /** Indicates clearly that personal contact info is stripped from all public payloads. */
   citizenPiiProtected: true;
   isDemoData: boolean;
+  /** Confirmed cloud synchronization lifecycle status */
+  syncStatus?: ReportSyncStatus;
+  syncTarget?: ReportSyncTarget;
+  syncError?: string;
+  lastSyncAttemptAt?: string;
 }
 
 export interface DuplicateCheckCandidate {

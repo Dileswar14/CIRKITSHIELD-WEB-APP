@@ -28,10 +28,11 @@ import {
   HazardReport,
   HazardSeverity,
   LocalAreaNotification,
+  ReportSyncStatus,
 } from '../types/hazard';
 import { useAuth } from './authContext';
 import { findDuplicateHazardReport } from './duplicateDetection';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, getAppCheckToken, handleFirestoreError, OperationType } from './firebase';
 import { computeSlaDueAt, suggestUnitForZone } from './slaAndExport';
 
 const STORAGE_KEY = 'cirkitshield_india_demo_reports_v2';
@@ -41,11 +42,32 @@ const RADIUS_STORAGE_KEY = 'cirkitshield_dup_radius_v1';
 const SUBSCRIPTION_STORAGE_KEY = 'cirkitshield_area_subscription_v1';
 
 export type CreateReportResult =
-  | { ok: true; report: HazardReport; syncedToCloud: boolean; queuedOffline: boolean }
-  | { ok: false; duplicate: DuplicateMatchResult };
+  | {
+      ok: true;
+      report: HazardReport;
+      syncStatus: ReportSyncStatus;
+      syncedToCloud: boolean;
+      queuedOffline: boolean;
+      errorMessage?: string;
+    }
+  | {
+      ok: false;
+      reason: 'duplicate' | 'validation' | 'rate_limited';
+      duplicate?: DuplicateMatchResult;
+      errorMessage: string;
+    };
+
+export interface RetryReportSyncResult {
+  ok: boolean;
+  report?: HazardReport;
+  syncStatus: ReportSyncStatus;
+  syncedToCloud: boolean;
+  errorMessage?: string;
+}
 
 interface QueuedAction {
   id: string;
+  reportId?: string;
   type: 'create_report' | 'field_clearance';
   payload: unknown;
   createdAt: string;
@@ -67,6 +89,49 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<strin
     }
   }
   return out;
+}
+
+function stripClientSyncMetadata(report: HazardReport): Record<string, unknown> {
+  const {
+    syncStatus: _syncStatus,
+    syncTarget: _syncTarget,
+    syncError: _syncError,
+    lastSyncAttemptAt: _lastSyncAttemptAt,
+    ...rest
+  } = report;
+  return rest;
+}
+
+function extractSyncErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    try {
+      const parsed = JSON.parse(err.message) as { error?: string };
+      if (parsed && typeof parsed.error === 'string') return parsed.error;
+    } catch {
+      // Plain error message
+    }
+    return err.message;
+  }
+  return 'Cloud synchronization failed. Please retry.';
+}
+
+function buildPublicIntakePayload(report: HazardReport) {
+  return {
+    category: report.category,
+    severity: report.severity,
+    state: report.state,
+    city: report.city,
+    ...(report.pinCode ? { pinCode: report.pinCode } : {}),
+    zone: report.zone,
+    landmark: report.landmark,
+    ...(report.assetId ? { assetId: report.assetId } : {}),
+    locationSource: report.locationSource ?? 'manual',
+    coordinates: report.coordinates,
+    description: report.description,
+    distanceObservedMeters: report.distanceObservedMeters,
+    ...(report.beforePhoto ? { beforePhoto: report.beforePhoto } : {}),
+    ...(report.aiTriageSummary ? { aiTriageSummary: report.aiTriageSummary } : {}),
+  };
 }
 
 function sanitizePhotoForFirestore(photo?: EvidencePhoto): EvidencePhoto | undefined {
@@ -141,7 +206,8 @@ export interface IReportRepository {
     ok: boolean;
     alreadyConfirmed: boolean;
   };
-  createReport(input: CreateReportInput): CreateReportResult;
+  createReport(input: CreateReportInput): Promise<CreateReportResult>;
+  retryReportSync(reportId: string): Promise<RetryReportSyncResult>;
   triageAndDispatch(
     reportId: string,
     severity: HazardSeverity,
@@ -328,11 +394,21 @@ function formatNowIso(): string {
   return new Date().toISOString();
 }
 
-function generateTrackingCode(existing: HazardReport[], city: string): string {
-  const num = 205 + existing.length;
+let localIdSeq = 0;
+
+function nextLocalIdentifiers(existing: HazardReport[], city: string): {
+  id: string;
+  trackingCode: string;
+} {
+  localIdSeq += 1;
+  const now = Date.now();
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  const id = `rep-${now}-${localIdSeq}-${rand.toLowerCase()}`;
+  const num = 205 + existing.length + localIdSeq;
   const padded = String(num).padStart(4, '0');
   const prefix = city.trim().toLowerCase() === 'bhilai' ? 'CS-BHL' : 'CS-IND';
-  return `${prefix}-2026-${padded}`;
+  const trackingCode = `${prefix}-2026-${padded}-${rand}`;
+  return { id, trackingCode };
 }
 
 interface ReportContextValue extends IReportRepository {
@@ -350,6 +426,7 @@ interface ReportContextValue extends IReportRepository {
   duplicateRadiusMeters: number;
   setDuplicateRadiusMeters: (meters: number) => void;
   offlineQueueCount: number;
+  failedSyncCount: number;
   flushOfflineQueue: () => Promise<number>;
   isAlertBoxOpen: boolean;
   openAlertBox: (areaFilter?: string) => void;
@@ -410,6 +487,11 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
     }
   });
 
+  const reportsRef = React.useRef<HazardReport[]>(reports);
+  reportsRef.current = reports;
+  const offlineQueueRef = React.useRef<QueuedAction[]>(offlineQueue);
+  offlineQueueRef.current = offlineQueue;
+
   // Real-time Firestore Listeners for /reports and /notifications
   useEffect(() => {
     const reportsQuery = query(
@@ -430,6 +512,9 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
             id: docSnap.id,
             reportedAt: repAt,
             updatedAt: updAt,
+            syncStatus: 'synced',
+            syncTarget: 'firestore',
+            syncError: undefined,
           });
         });
         docs.sort((a, b) => Date.parse(b.reportedAt) - Date.parse(a.reportedAt));
@@ -465,7 +550,34 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    // Hydrate server-accepted anonymous citizen reports on mount
+    let active = true;
+    fetch('/api/reports/public')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { ok?: boolean; reports?: HazardReport[] } | null) => {
+        if (!active || !data?.ok || !Array.isArray(data.reports) || data.reports.length === 0) {
+          return;
+        }
+        setReports((prev) => {
+          const byId = new Map<string, HazardReport>();
+          prev.forEach((r) => byId.set(r.id, r));
+          data.reports!.forEach((srv) => {
+            const existing = byId.get(srv.id);
+            if (!existing || existing.syncTarget !== 'firestore') {
+              byId.set(srv.id, srv);
+            }
+          });
+          return Array.from(byId.values()).sort(
+            (a, b) => Date.parse(b.reportedAt) - Date.parse(a.reportedAt)
+          );
+        });
+      })
+      .catch(() => {
+        // Non-blocking hydration when offline or mocked
+      });
+
     return () => {
+      active = false;
       unsubReports();
       unsubNotifs();
     };
@@ -610,7 +722,7 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const writeReportToFirestore = async (report: HazardReport) => {
+  const writeReportToFirestore = async (report: HazardReport): Promise<boolean> => {
     const user = auth.currentUser;
     if (!user || !user.emailVerified) return false;
     const docPath = `reports/${report.id}`;
@@ -618,13 +730,14 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
       const cleanBefore = sanitizePhotoForFirestore(report.beforePhoto);
       const cleanAfter = sanitizePhotoForFirestore(report.afterPhoto);
       const payload = stripUndefined({
-        ...report,
+        ...stripClientSyncMetadata(report),
         reporterUid: user.uid,
         beforePhoto: cleanBefore,
         afterPhoto: cleanAfter,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
         citizenPiiProtected: true,
+        isDemoData: false,
       });
       await setDoc(doc(db, 'reports', report.id), payload);
       return true;
@@ -671,6 +784,139 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const submitToPublicIntakeEndpoint = async (
+    report: HazardReport
+  ): Promise<
+    | {
+        ok: true;
+        report: HazardReport;
+        notification: LocalAreaNotification;
+        persistedToFirestore: boolean;
+      }
+    | {
+        ok: false;
+        status: number;
+        reason: 'validation' | 'duplicate' | 'rate_limited' | 'network_or_server';
+        errorMessage: string;
+        duplicate?: DuplicateMatchResult;
+      }
+  > => {
+    try {
+      const appCheckToken = await getAppCheckToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (appCheckToken) {
+        headers['X-Firebase-AppCheck'] = appCheckToken;
+      }
+      const resp = await fetch('/api/reports/public', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(buildPublicIntakePayload(report)),
+      });
+
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        report?: HazardReport;
+        notification?: LocalAreaNotification;
+        persistedToFirestore?: boolean;
+        reason?: string;
+        error?: string;
+        duplicate?: DuplicateMatchResult;
+      };
+
+      if (!resp.ok || !body.ok || !body.report) {
+        if (resp.status === 409) {
+          return {
+            ok: false,
+            status: 409,
+            reason: 'duplicate',
+            errorMessage: body.error || 'Duplicate hazard already reported in this area.',
+            duplicate: body.duplicate,
+          };
+        }
+        if (resp.status === 400 || resp.status === 403 || resp.status === 413) {
+          return {
+            ok: false,
+            status: resp.status,
+            reason: 'validation',
+            errorMessage: body.error || 'Report payload failed server validation.',
+          };
+        }
+        if (resp.status === 429) {
+          return {
+            ok: false,
+            status: 429,
+            reason: 'rate_limited',
+            errorMessage:
+              body.error || 'Too many submissions right now. Please retry shortly.',
+          };
+        }
+        return {
+          ok: false,
+          status: resp.status || 503,
+          reason: 'network_or_server',
+          errorMessage:
+            body.error ||
+            'Public intake service is temporarily unavailable. You can retry safely.',
+        };
+      }
+
+      const persistedToFirestore = Boolean(body.persistedToFirestore);
+      const normalizedReport: HazardReport = {
+        ...body.report,
+        syncStatus: persistedToFirestore ? 'synced' : 'pending',
+        syncTarget: persistedToFirestore ? 'firestore' : 'server_intake',
+        syncError: undefined,
+        lastSyncAttemptAt: formatNowIso(),
+      };
+
+      return {
+        ok: true,
+        report: normalizedReport,
+        notification: body.notification!,
+        persistedToFirestore,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        reason: 'network_or_server',
+        errorMessage:
+          err instanceof Error && err.message
+            ? `Network request failed: ${err.message}`
+            : 'Network request failed while reaching cloud intake.',
+      };
+    }
+  };
+
+  const upsertReportInState = (targetId: string, updated: HazardReport) => {
+    reportsRef.current = reportsRef.current.map((r) => (r.id === targetId ? updated : r));
+    setReports((prev) => prev.map((r) => (r.id === targetId ? updated : r)));
+  };
+
+  const enqueueUniqueReportSync = (report: HazardReport) => {
+    const entry: QueuedAction = {
+      id: `q-${report.id}`,
+      reportId: report.id,
+      type: 'create_report',
+      payload: report,
+      createdAt: formatNowIso(),
+    };
+    const nextQueue = [
+      ...offlineQueueRef.current.filter((q) => q.reportId !== report.id),
+      entry,
+    ];
+    offlineQueueRef.current = nextQueue;
+    setOfflineQueue(nextQueue);
+  };
+
+  const removeQueuedReportSync = (reportId: string) => {
+    const nextQueue = offlineQueueRef.current.filter((q) => q.reportId !== reportId);
+    offlineQueueRef.current = nextQueue;
+    setOfflineQueue(nextQueue);
+  };
+
   const syncBaselineToCloud = async (): Promise<number> => {
     const user = auth.currentUser;
     if (!user || !user.emailVerified) return 0;
@@ -690,19 +936,183 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
     return count;
   };
 
+  const retryReportSync = async (reportId: string): Promise<RetryReportSyncResult> => {
+    const target = reportsRef.current.find((r) => r.id === reportId);
+    if (!target) {
+      return {
+        ok: false,
+        syncStatus: 'failed',
+        syncedToCloud: false,
+        errorMessage: 'Report not found.',
+      };
+    }
+
+    if (target.syncStatus === 'synced' && target.syncTarget === 'firestore') {
+      return {
+        ok: true,
+        report: target,
+        syncStatus: 'synced',
+        syncedToCloud: true,
+      };
+    }
+
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+    if (!isOnline) {
+      return {
+        ok: false,
+        report: target,
+        syncStatus: 'queued_offline',
+        syncedToCloud: false,
+        errorMessage: 'Device is still offline. Sync will resume when connection returns.',
+      };
+    }
+
+    const attemptAt = formatNowIso();
+    const isVerified = Boolean(auth.currentUser?.emailVerified);
+    const syncingReport: HazardReport = {
+      ...target,
+      syncStatus: 'syncing',
+      syncTarget: isVerified ? 'firestore' : 'server_intake',
+      syncError: undefined,
+      lastSyncAttemptAt: attemptAt,
+    };
+    upsertReportInState(reportId, syncingReport);
+
+    if (isVerified) {
+      try {
+        await writeReportToFirestore(syncingReport);
+        const confirmed: HazardReport = {
+          ...syncingReport,
+          reporterUid: auth.currentUser?.uid,
+          isDemoData: false,
+          syncStatus: 'synced',
+          syncTarget: 'firestore',
+          syncError: undefined,
+          lastSyncAttemptAt: formatNowIso(),
+        };
+        upsertReportInState(reportId, confirmed);
+        removeQueuedReportSync(reportId);
+        return {
+          ok: true,
+          report: confirmed,
+          syncStatus: 'synced',
+          syncedToCloud: true,
+        };
+      } catch (err) {
+        const errorMessage = extractSyncErrorMessage(err);
+        const failed: HazardReport = {
+          ...syncingReport,
+          syncStatus: 'failed',
+          syncTarget: 'firestore',
+          syncError: errorMessage,
+          lastSyncAttemptAt: formatNowIso(),
+        };
+        upsertReportInState(reportId, failed);
+        enqueueUniqueReportSync(failed);
+        return {
+          ok: false,
+          report: failed,
+          syncStatus: 'failed',
+          syncedToCloud: false,
+          errorMessage,
+        };
+      }
+    }
+
+    const intakeRes = await submitToPublicIntakeEndpoint(syncingReport);
+    if (intakeRes.ok) {
+      upsertReportInState(reportId, intakeRes.report);
+      removeQueuedReportSync(reportId);
+      setLastCreatedTrackingCode((prev) =>
+        prev === target.trackingCode ? intakeRes.report.trackingCode : prev
+      );
+      return {
+        ok: true,
+        report: intakeRes.report,
+        syncStatus: intakeRes.report.syncStatus ?? 'pending',
+        syncedToCloud: intakeRes.persistedToFirestore,
+      };
+    }
+
+    const failedReport: HazardReport = {
+      ...syncingReport,
+      syncStatus: 'failed',
+      syncTarget: 'server_intake',
+      syncError: intakeRes.errorMessage,
+      lastSyncAttemptAt: formatNowIso(),
+    };
+    upsertReportInState(reportId, failedReport);
+    if (intakeRes.reason === 'network_or_server' || intakeRes.reason === 'rate_limited') {
+      enqueueUniqueReportSync(failedReport);
+    }
+    return {
+      ok: false,
+      report: failedReport,
+      syncStatus: 'failed',
+      syncedToCloud: false,
+      errorMessage: intakeRes.errorMessage,
+    };
+  };
+
   const flushOfflineQueue = async (): Promise<number> => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
-    if (!auth.currentUser?.emailVerified || offlineQueue.length === 0) return 0;
+    const queueSnapshot = offlineQueueRef.current;
+    if (queueSnapshot.length === 0) return 0;
 
     let flushed = 0;
     const remaining: QueuedAction[] = [];
 
-    for (const item of offlineQueue) {
+    for (const item of queueSnapshot) {
       try {
         if (item.type === 'create_report') {
-          await writeReportToFirestore(item.payload as HazardReport);
-          flushed += 1;
+          const rep = item.payload as HazardReport;
+          const liveVersion = reportsRef.current.find((r) => r.id === rep.id) ?? rep;
+
+          if (auth.currentUser?.emailVerified) {
+            await writeReportToFirestore(liveVersion);
+            const confirmed: HazardReport = {
+              ...liveVersion,
+              reporterUid: auth.currentUser.uid,
+              isDemoData: false,
+              syncStatus: 'synced',
+              syncTarget: 'firestore',
+              syncError: undefined,
+              lastSyncAttemptAt: formatNowIso(),
+            };
+            upsertReportInState(liveVersion.id, confirmed);
+            flushed += 1;
+          } else {
+            const intakeRes = await submitToPublicIntakeEndpoint(liveVersion);
+            if (intakeRes.ok) {
+              upsertReportInState(liveVersion.id, intakeRes.report);
+              setLastCreatedTrackingCode((prev) =>
+                prev === liveVersion.trackingCode ? intakeRes.report.trackingCode : prev
+              );
+              flushed += 1;
+            } else if (intakeRes.reason === 'duplicate' || intakeRes.reason === 'validation') {
+              upsertReportInState(liveVersion.id, {
+                ...liveVersion,
+                syncStatus: 'failed',
+                syncTarget: 'server_intake',
+                syncError: intakeRes.errorMessage,
+                lastSyncAttemptAt: formatNowIso(),
+              });
+            } else {
+              upsertReportInState(liveVersion.id, {
+                ...liveVersion,
+                syncStatus: 'failed',
+                syncTarget: 'server_intake',
+                syncError: intakeRes.errorMessage,
+                lastSyncAttemptAt: formatNowIso(),
+              });
+              remaining.push(item);
+            }
+          }
         } else if (item.type === 'field_clearance') {
+          if (!auth.currentUser?.emailVerified) {
+            remaining.push(item);
+            continue;
+          }
           const p = item.payload as {
             reportId: string;
             assignedTeamId: string;
@@ -730,6 +1140,7 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    offlineQueueRef.current = remaining;
     setOfflineQueue(remaining);
     return flushed;
   };
@@ -747,12 +1158,22 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
     [notifications]
   );
 
+  const failedSyncCount = useMemo(
+    () => reports.filter((r) => r.syncStatus === 'failed').length,
+    [reports]
+  );
+
   const value = useMemo<ReportContextValue>(() => {
-    const pushNotification = (notif: LocalAreaNotification) => {
+    const pushNotification = (
+      notif: LocalAreaNotification,
+      opts?: { skipFirestore?: boolean }
+    ) => {
       setNotifications((prev) => [notif, ...prev].slice(0, 50));
       setActiveToast(notif);
       void dispatchRealNotifications(notif, areaSubscription);
-      void writeNotificationToFirestore(notif);
+      if (!opts?.skipFirestore) {
+        void writeNotificationToFirestore(notif);
+      }
     };
 
     return {
@@ -770,7 +1191,9 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
       duplicateRadiusMeters,
       setDuplicateRadiusMeters,
       offlineQueueCount: offlineQueue.length,
+      failedSyncCount,
       flushOfflineQueue,
+      retryReportSync,
       isAlertBoxOpen,
       openAlertBox: (areaFilter?: string) => {
         if (areaFilter) setSelectedAlertArea(areaFilter);
@@ -841,8 +1264,9 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
 
         return { ok: true, alreadyConfirmed: false };
       },
-      createReport: (input: CreateReportInput) => {
+      createReport: async (input: CreateReportInput): Promise<CreateReportResult> => {
         const now = formatNowIso();
+        const currentReports = reportsRef.current;
         const zoneMeta = BHILAI_ZONES.find((z) => z.name === input.zone);
         const isBhilai = input.city.trim().toLowerCase() === 'bhilai';
         const resolvedLat =
@@ -855,7 +1279,7 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
             : Number(input.lng.toFixed(4));
 
         const duplicateMatch = findDuplicateHazardReport(
-          reports,
+          currentReports,
           {
             category: input.category,
             city: input.city,
@@ -872,28 +1296,41 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
         );
 
         if (duplicateMatch) {
-          return { ok: false, duplicate: duplicateMatch };
+          return {
+            ok: false,
+            reason: 'duplicate',
+            duplicate: duplicateMatch,
+            errorMessage: `Duplicate prevented: ${duplicateMatch.reason} Existing Tracking ID: ${duplicateMatch.report.trackingCode}.`,
+          };
         }
 
-        const trackingCode = generateTrackingCode(reports, input.city);
-        const id = `rep-${Date.now()}`;
+        const { id, trackingCode } = nextLocalIdentifiers(currentReports, input.city);
         const safeDist = HAZARD_CATEGORIES[input.category].safeDistanceMeters;
         const suggestedTeam = suggestUnitForZone(input.zone);
         const slaDueAt = computeSlaDueAt(now, input.severity);
+        const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+        const isVerifiedUser = Boolean(auth.currentUser?.emailVerified);
 
-        const newReport: HazardReport = {
+        const initialSyncStatus: ReportSyncStatus = isOnline ? 'syncing' : 'queued_offline';
+        const initialSyncTarget = isOnline
+          ? isVerifiedUser
+            ? 'firestore'
+            : 'server_intake'
+          : 'local_only';
+
+        const draftReport: HazardReport = {
           id,
           trackingCode,
           reporterUid: auth.currentUser?.uid,
           category: input.category,
           severity: input.severity,
           status: 'submitted',
-          state: input.state,
+          state: input.state.trim(),
           city: input.city.trim(),
           pinCode: input.pinCode?.trim() || undefined,
           zone: input.zone.trim() || input.city.trim(),
           landmark: input.landmark.trim(),
-          assetId: input.assetId?.trim() || undefined,
+          assetId: input.assetId?.trim().toUpperCase() || undefined,
           locationSource: input.locationSource,
           coordinates: {
             xPct: input.xPct,
@@ -911,10 +1348,10 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
           updatedAt: now,
           timeline: [
             {
-              id: `ev-${Date.now()}`,
+              id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               timestamp: now,
               actorRole: 'Citizen',
-              actorLabel: 'Anonymous Citizen Report',
+              actorLabel: isVerifiedUser ? 'Verified Citizen Report' : 'Anonymous Citizen Report',
               action: 'Report Submitted & Local Area Alerted',
               note: `Observed from ${Math.max(10, input.distanceObservedMeters)}m distance.${
                 input.assetId ? ` Asset QR: ${input.assetId}.` : ''
@@ -922,56 +1359,163 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
             },
           ],
           citizenPiiProtected: true,
-          isDemoData: !auth.currentUser?.emailVerified,
+          isDemoData: false,
+          syncStatus: initialSyncStatus,
+          syncTarget: initialSyncTarget,
+          lastSyncAttemptAt: now,
         };
 
-        setReports((prev) => [newReport, ...prev]);
-        setLastCreatedTrackingCode(trackingCode);
+        reportsRef.current = [draftReport, ...reportsRef.current];
+        setReports((prev) => [draftReport, ...prev]);
 
-        const isOnline = typeof navigator === 'undefined' || navigator.onLine;
-        let queuedOffline = false;
-        let syncedToCloud = false;
-
-        if (!isOnline || !auth.currentUser?.emailVerified) {
-          queuedOffline = !isOnline;
-          if (!isOnline) {
-            setOfflineQueue((prev) => [
-              ...prev,
-              {
-                id: `q-${Date.now()}`,
-                type: 'create_report',
-                payload: newReport,
-                createdAt: now,
-              },
-            ]);
-          }
-        } else {
-          syncedToCloud = true;
-          void writeReportToFirestore(newReport).catch(() => {});
-        }
-
-        pushNotification({
-          id: `notif-${Date.now()}`,
-          reportId: newReport.id,
-          trackingCode: newReport.trackingCode,
+        const buildLocalNotif = (rep: HazardReport): LocalAreaNotification => ({
+          id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          reportId: rep.id,
+          trackingCode: rep.trackingCode,
           kind: 'hazard_reported',
-          title: `New Hazard Alert in ${newReport.zone}, ${newReport.city}`,
-          message: `${HAZARD_CATEGORIES[newReport.category].label}: ${newReport.description} Stay at least ${safeDist}m away from ${newReport.landmark}.`,
-          category: newReport.category,
+          title: `New Hazard Alert in ${rep.zone}, ${rep.city}`,
+          message: `${HAZARD_CATEGORIES[rep.category].label}: ${rep.description} Stay at least ${safeDist}m away from ${rep.landmark}.`,
+          category: rep.category,
           categoryVerifiedBySolver: false,
-          severity: newReport.severity,
-          status: newReport.status,
-          state: newReport.state,
-          city: newReport.city,
-          zone: newReport.zone,
-          landmark: newReport.landmark,
+          severity: rep.severity,
+          status: rep.status,
+          state: rep.state,
+          city: rep.city,
+          zone: rep.zone,
+          landmark: rep.landmark,
           safeDistanceMeters: safeDist,
-          hazardPhoto: newReport.beforePhoto,
-          createdAt: now,
+          hazardPhoto: rep.beforePhoto,
+          createdAt: rep.reportedAt,
           isRead: false,
         });
 
-        return { ok: true, report: newReport, syncedToCloud, queuedOffline };
+        // 1. Offline mode: queue locally & never mark synced
+        if (!isOnline) {
+          setLastCreatedTrackingCode(draftReport.trackingCode);
+          enqueueUniqueReportSync(draftReport);
+          pushNotification(buildLocalNotif(draftReport), { skipFirestore: true });
+          return {
+            ok: true,
+            report: draftReport,
+            syncStatus: 'queued_offline',
+            syncedToCloud: false,
+            queuedOffline: true,
+          };
+        }
+
+        // 2. Verified Google User online: await Firestore confirmation before marking synced
+        if (isVerifiedUser) {
+          setLastCreatedTrackingCode(draftReport.trackingCode);
+          try {
+            await writeReportToFirestore(draftReport);
+            const syncedReport: HazardReport = {
+              ...draftReport,
+              syncStatus: 'synced',
+              syncTarget: 'firestore',
+              syncError: undefined,
+              lastSyncAttemptAt: formatNowIso(),
+            };
+            upsertReportInState(draftReport.id, syncedReport);
+            pushNotification(buildLocalNotif(syncedReport));
+            return {
+              ok: true,
+              report: syncedReport,
+              syncStatus: 'synced',
+              syncedToCloud: true,
+              queuedOffline: false,
+            };
+          } catch (err) {
+            const errorMessage = extractSyncErrorMessage(err);
+            const failedReport: HazardReport = {
+              ...draftReport,
+              syncStatus: 'failed',
+              syncTarget: 'firestore',
+              syncError: errorMessage,
+              lastSyncAttemptAt: formatNowIso(),
+            };
+            upsertReportInState(draftReport.id, failedReport);
+            enqueueUniqueReportSync(failedReport);
+            pushNotification(buildLocalNotif(failedReport), { skipFirestore: true });
+            return {
+              ok: true,
+              report: failedReport,
+              syncStatus: 'failed',
+              syncedToCloud: false,
+              queuedOffline: false,
+              errorMessage,
+            };
+          }
+        }
+
+        // 3. Anonymous Citizen online: validate & submit via backend /api/reports/public
+        const intakeRes = await submitToPublicIntakeEndpoint(draftReport);
+        if (!intakeRes.ok) {
+          if (intakeRes.reason === 'validation') {
+            reportsRef.current = reportsRef.current.filter((r) => r.id !== draftReport.id);
+            setReports((prev) => prev.filter((r) => r.id !== draftReport.id));
+            return {
+              ok: false,
+              reason: 'validation',
+              errorMessage: intakeRes.errorMessage,
+            };
+          }
+
+          if (intakeRes.reason === 'duplicate') {
+            reportsRef.current = reportsRef.current.filter((r) => r.id !== draftReport.id);
+            setReports((prev) => prev.filter((r) => r.id !== draftReport.id));
+            if (intakeRes.duplicate?.report) {
+              const serverDup = intakeRes.duplicate.report;
+              setReports((prev) =>
+                prev.some((r) => r.id === serverDup.id) ? prev : [serverDup, ...prev]
+              );
+            }
+            return {
+              ok: false,
+              reason: 'duplicate',
+              duplicate: intakeRes.duplicate,
+              errorMessage: intakeRes.errorMessage,
+            };
+          }
+
+          const failedReport: HazardReport = {
+            ...draftReport,
+            syncStatus: 'failed',
+            syncTarget: 'server_intake',
+            syncError: intakeRes.errorMessage,
+            lastSyncAttemptAt: formatNowIso(),
+          };
+          upsertReportInState(draftReport.id, failedReport);
+          enqueueUniqueReportSync(failedReport);
+          setLastCreatedTrackingCode(failedReport.trackingCode);
+          pushNotification(buildLocalNotif(failedReport), { skipFirestore: true });
+          return {
+            ok: true,
+            report: failedReport,
+            syncStatus: 'failed',
+            syncedToCloud: false,
+            queuedOffline: false,
+            errorMessage: intakeRes.errorMessage,
+          };
+        }
+
+        const confirmedReport = intakeRes.report;
+        upsertReportInState(draftReport.id, confirmedReport);
+        setLastCreatedTrackingCode(confirmedReport.trackingCode);
+        pushNotification(intakeRes.notification || buildLocalNotif(confirmedReport), {
+          skipFirestore: true,
+        });
+
+        const finalSyncStatus =
+          confirmedReport.syncStatus ??
+          (intakeRes.persistedToFirestore ? 'synced' : 'pending');
+
+        return {
+          ok: true,
+          report: confirmedReport,
+          syncStatus: finalSyncStatus,
+          syncedToCloud: intakeRes.persistedToFirestore,
+          queuedOffline: false,
+        };
       },
       triageAndDispatch: (reportId, severity, teamId, adminLabel, note, options) => {
         const now = formatNowIso();
@@ -1394,6 +1938,7 @@ export function ReportProvider({ children }: { children: React.ReactNode }) {
     areaSubscription,
     duplicateRadiusMeters,
     offlineQueue,
+    failedSyncCount,
     isAlertBoxOpen,
     activeToast,
     confirmedDuplicateIds,

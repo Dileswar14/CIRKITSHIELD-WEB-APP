@@ -1,7 +1,8 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
@@ -119,6 +120,7 @@ function getAiClient(): GoogleGenAI | null {
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '4mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
@@ -572,10 +574,39 @@ Categories allowed:
 
   // Vite Dev Middleware or Static Production Hosting
   if (!IS_PROD) {
+    process.env.DISABLE_HMR ??= 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
+
+    app.get('/@vite/client', async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (result?.code) {
+          const code = result.code.replace(
+            /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+            'const transport = { connect: async () => {}, disconnect: async () => {}, send: async () => {} };'
+          );
+          res
+            .status(200)
+            .set({
+              'Content-Type': 'text/javascript',
+              'Cache-Control': 'no-cache',
+            })
+            .send(code);
+          return;
+        }
+      } catch {
+        // Fallback to Vite's default middleware if transformRequest fails
+      }
+      next();
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
@@ -590,7 +621,7 @@ Categories allowed:
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`CIRKITSHIELD server listening on http://0.0.0.0:${PORT}`);
   });
 }

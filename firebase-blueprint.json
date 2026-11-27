@@ -1,13 +1,12 @@
 {
   "entities": {
-    "HazardReport": {
-      "title": "HazardReport",
-      "description": "PII-free electrical hazard incident record synchronized in real time across citizen apps, field units, and operations.",
+    "PublicHazardReport": {
+      "title": "PublicHazardReport",
+      "description": "Publicly readable, strictly PII-free electrical hazard incident feed. Never contains reporterUid, personal verifier identities, callback refs, or internal field notes.",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "trackingCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
-        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "category": {
           "type": "string",
           "enum": [
@@ -31,10 +30,10 @@
         },
         "state": { "type": "string", "minLength": 2, "maxLength": 80 },
         "city": { "type": "string", "minLength": 2, "maxLength": 80 },
-        "pinCode": { "type": "string", "maxLength": 6 },
+        "pinCode": { "type": "string", "maxLength": 6, "pattern": "^[0-9]{6}$" },
         "zone": { "type": "string", "minLength": 2, "maxLength": 120 },
         "landmark": { "type": "string", "minLength": 3, "maxLength": 200 },
-        "assetId": { "type": "string", "maxLength": 64 },
+        "assetId": { "type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9_\\-]+$" },
         "locationSource": { "type": "string", "enum": ["manual", "pincode", "gps", "pilot_preset", "qr_asset", "whatsapp_bot"] },
         "coordinates": { "type": "object" },
         "description": { "type": "string", "minLength": 10, "maxLength": 1000 },
@@ -45,24 +44,23 @@
         "categoryVerifiedBySolver": { "type": "boolean" },
         "estimatedResolutionTime": { "type": "string", "maxLength": 80 },
         "solverAdvisoryNote": { "type": "string", "maxLength": 400 },
+        "assignedTeamId": { "type": "string", "maxLength": 64 },
         "duplicateConfirmations": { "type": "number" },
         "slaDueAt": { "type": "string", "maxLength": 40 },
-        "assignedTeamId": { "type": "string", "maxLength": 64 },
         "fieldChecklist": { "type": "object" },
-        "fieldNotes": { "type": "string", "maxLength": 600 },
-        "verificationRecord": { "type": "object" },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
         "citizenFeedback": { "type": "object" },
-        "timeline": { "type": "array" },
+        "publicTimeline": { "type": "array" },
         "reportedAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
+        "publicVisibilityApproved": { "type": "boolean" },
         "citizenPiiProtected": { "type": "boolean" },
         "isDemoData": { "type": "boolean" }
       },
       "required": [
         "id",
         "trackingCode",
-        "reporterUid",
         "category",
         "severity",
         "status",
@@ -76,35 +74,60 @@
         "reportedAt",
         "createdAt",
         "updatedAt",
-        "timeline",
+        "publicTimeline",
+        "publicVisibilityApproved",
         "citizenPiiProtected",
         "isDemoData"
       ]
     },
-    "LocalAreaNotification": {
-      "title": "LocalAreaNotification",
-      "description": "Neighborhood safety alert broadcast with photo and estimated solve time.",
+    "PrivateHazardReport": {
+      "title": "PrivateHazardReport",
+      "description": "Restricted 1:1 private record storing reporterUid, optional masked callback ref, internal verification identities, operational field notes, and audit metadata.",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "reportId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "trackingCode": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trackingCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "maskedCallbackRef": { "type": "string", "maxLength": 80 },
+        "assignedTeamId": { "type": "string", "maxLength": 64 },
+        "internalFieldNotes": { "type": "string", "maxLength": 600 },
+        "internalVerificationDetails": { "type": "object" },
+        "privateAuditMetadata": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "reportId",
+        "trackingCode",
+        "reporterUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LocalAreaNotification": {
+      "title": "LocalAreaNotification",
+      "description": "Public safety alert broadcast containing only hazard safety metadata, estimated solve time, and sanitized photos. Never exposes authorUid or reporterUid.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trackingCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
         "kind": { "type": "string", "enum": ["hazard_reported", "crew_eta_update", "field_cleared", "problem_solved"] },
         "title": { "type": "string", "minLength": 3, "maxLength": 160 },
         "message": { "type": "string", "minLength": 5, "maxLength": 600 },
-        "category": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "enum": ["broken_wire", "transformer_fault", "waterlogging_electrical", "exposed_sparking_cable", "damaged_pole"] },
         "categoryVerifiedBySolver": { "type": "boolean" },
         "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
-        "status": { "type": "string", "maxLength": 48 },
-        "state": { "type": "string", "maxLength": 80 },
-        "city": { "type": "string", "maxLength": 80 },
-        "zone": { "type": "string", "maxLength": 120 },
-        "landmark": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["submitted", "triaged", "dispatched", "field_cleared_pending_verification", "resolved"] },
+        "state": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "zone": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "landmark": { "type": "string", "minLength": 3, "maxLength": 200 },
         "safeDistanceMeters": { "type": "number" },
         "estimatedResolutionTime": { "type": "string", "maxLength": 80 },
         "hazardPhoto": { "type": "object" },
         "proofPhoto": { "type": "object" },
+        "publicSafetyApproved": { "type": "boolean" },
         "citizenPiiProtected": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "createdAtIso": { "type": "string", "maxLength": 40 }
@@ -112,7 +135,6 @@
       "required": [
         "id",
         "reportId",
-        "authorUid",
         "trackingCode",
         "kind",
         "title",
@@ -125,6 +147,7 @@
         "zone",
         "landmark",
         "safeDistanceMeters",
+        "publicSafetyApproved",
         "citizenPiiProtected",
         "createdAt",
         "createdAtIso"
@@ -132,7 +155,7 @@
     },
     "UserRoleAssignment": {
       "title": "UserRoleAssignment",
-      "description": "Authoritative RBAC assignment document controlling field_team, verifier, and admin access.",
+      "description": "Authoritative RBAC assignment document controlling field_team, verifier, and admin access during transition to Firebase custom claims.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -162,11 +185,10 @@
     },
     "PoleAsset": {
       "title": "PoleAsset",
-      "description": "QR-tagged electrical pole or transformer asset tracking repeat-fault counts.",
+      "description": "Public PII-free QR-tagged electrical pole or transformer asset tracking repeat-fault counts.",
       "type": "object",
       "properties": {
-        "assetId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assetId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "assetType": { "type": "string", "enum": ["pole", "transformer", "feeder_pillar", "streetlight"] },
         "city": { "type": "string", "minLength": 2, "maxLength": 80 },
         "zone": { "type": "string", "minLength": 2, "maxLength": 120 },
@@ -180,7 +202,6 @@
       },
       "required": [
         "assetId",
-        "ownerUid",
         "assetType",
         "city",
         "zone",
@@ -192,28 +213,46 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "LegacyHazardReport": {
+      "title": "LegacyHazardReport",
+      "description": "Legacy combined report document retained strictly for non-destructive migration; public reads disabled.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "reporterUid"]
     }
   },
   "firestore": {
-    "/reports/{reportId}": {
-      "schema": { "$ref": "#/entities/HazardReport" },
-      "description": "Public PII-free electrical hazard incident reports."
+    "/public_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/PublicHazardReport" },
+      "description": "Publicly readable PII-free hazard feed gated by publicVisibilityApproved == true."
+    },
+    "/private_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/PrivateHazardReport" },
+      "description": "Restricted 1:1 private reporter, verification, and operational metadata readable only by report owner or authorized staff."
     },
     "/notifications/{notifId}": {
       "schema": { "$ref": "#/entities/LocalAreaNotification" },
-      "description": "Broadcast neighborhood hazard alerts and solved proofs."
+      "description": "Public neighborhood safety alerts without authorUid, reporterUid, or internal operational notes."
     },
     "/roles/{userId}": {
       "schema": { "$ref": "#/entities/UserRoleAssignment" },
-      "description": "Authoritative RBAC role record per Firebase user."
+      "description": "Authoritative RBAC role record per verified Firebase user."
     },
     "/subscriptions/{userId}": {
       "schema": { "$ref": "#/entities/AreaSubscription" },
-      "description": "Private local area notification subscription preferences."
+      "description": "Strictly owner-private local area alert subscriptions."
     },
     "/assets/{assetId}": {
       "schema": { "$ref": "#/entities/PoleAsset" },
-      "description": "QR-tagged electrical poles and transformers with fault counters."
+      "description": "Public PII-free QR-tagged electrical infrastructure fault counters."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/LegacyHazardReport" },
+      "description": "Legacy combined collection locked from public reads during non-destructive migration."
     }
   }
 }

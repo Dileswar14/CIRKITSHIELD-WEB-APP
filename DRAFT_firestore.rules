@@ -1,3 +1,13 @@
+// STATUS: DRAFT FIRESTORE SECURITY RULES (NOT FOR DIRECT DEPLOYMENT)
+// Active deployment source: firestore.rules (configured in firebase.json)
+// Backup of previous ruleset: firestore.rules.backup
+//
+// Architecture:
+// - Privacy-separated split model: /public_reports/{reportId} (PII-free) <-> /private_reports/{reportId} (restricted)
+// - Public alerts without authorUid: /notifications/{notifId}
+// - Dual-layer RBAC: Firebase Auth Custom Claims + authoritative /roles/{userId} + transitional bootstrap admin
+// - Legacy /reports/{reportId} locked down from public reads during non-destructive migration
+
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -22,26 +32,43 @@ service cloud.firestore {
     function isVerifiedUser() {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
+
+    // Custom Claims + Transitional Bootstrap Admin + Firestore Roles RBAC
+    function hasCustomRole(roleName) {
+      return isVerifiedUser() && ('role' in request.auth.token) && request.auth.token.role == roleName;
+    }
+    function isCustomAdmin() {
+      return isVerifiedUser()
+        && (('admin' in request.auth.token && request.auth.token.admin == true) || hasCustomRole('admin'));
+    }
+    // Transitional fallback to preserve existing administrator access until custom claims are provisioned
     function isBootstrapAdmin() {
       return isVerifiedUser() && request.auth.token.email == 'dileswarpatel412@gmail.com';
-    }
-    function userRole() {
-      return get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role;
     }
     function hasRoleDoc() {
       return exists(/databases/$(database)/documents/roles/$(request.auth.uid));
     }
+    function userRole() {
+      return get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role;
+    }
     function isAdmin() {
-      return isBootstrapAdmin() || (isVerifiedUser() && hasRoleDoc() && userRole() == 'admin');
+      return isCustomAdmin() || isBootstrapAdmin() || (isVerifiedUser() && hasRoleDoc() && userRole() == 'admin');
     }
     function isVerifier() {
-      return isAdmin() || (isVerifiedUser() && hasRoleDoc() && userRole() == 'verifier');
+      return isAdmin() || hasCustomRole('verifier') || (isVerifiedUser() && hasRoleDoc() && userRole() == 'verifier');
     }
     function isFieldTeam() {
-      return isAdmin() || (isVerifiedUser() && hasRoleDoc() && (userRole() == 'field_team' || userRole() == 'verifier'));
+      return isAdmin()
+        || hasCustomRole('field_team')
+        || hasCustomRole('verifier')
+        || (isVerifiedUser() && hasRoleDoc() && (userRole() == 'field_team' || userRole() == 'verifier'));
+    }
+    // Query-safe staff check for `allow list` without any get()/exists() DB reads
+    function isStaffForList() {
+      return isCustomAdmin() || isBootstrapAdmin() || hasCustomRole('verifier') || hasCustomRole('field_team');
     }
 
-    // Validation Helpers
+    // Validation Blueprints
     function isValidEvidencePhoto(photo) {
       return photo is map
         && photo.keys().hasAll(['dataUrl', 'capturedAt', 'source'])
@@ -72,24 +99,33 @@ service cloud.firestore {
         && cl.utilityAuthorityNotified is bool;
     }
 
-    function isValidVerificationRecord(vr) {
-      return vr is map
-        && vr.keys().hasAll(['verifierName', 'verifierBadgeId', 'verifiedAt', 'verificationNotes'])
-        && vr.keys().hasOnly(['verifierName', 'verifierBadgeId', 'verifiedAt', 'verificationNotes'])
-        && vr.verifierName is string && vr.verifierName.size() >= 2 && vr.verifierName.size() <= 100
-        && vr.verifierBadgeId is string && vr.verifierBadgeId.size() >= 3 && vr.verifierBadgeId.size() <= 40
-        && vr.verifiedAt is string && vr.verifiedAt.size() <= 40
-        && vr.verificationNotes is string && vr.verificationNotes.size() <= 500;
+    function isAllChecklistConfirmed(cl) {
+      return isValidChecklist(cl)
+        && cl.perimeterCordoned == true
+        && cl.visualHazardDocumented == true
+        && cl.publicDistanceMaintained == true
+        && cl.utilityAuthorityNotified == true;
     }
 
-    function isValidCitizenFeedback(fb) {
+    function isValidPublicTimelineEvent(ev) {
+      return ev is map
+        && ev.keys().hasAll(['id', 'timestamp', 'actorRole', 'actorLabel', 'action', 'note'])
+        && ev.keys().hasOnly(['id', 'timestamp', 'actorRole', 'actorLabel', 'action', 'note'])
+        && ev.id is string && ev.id.size() >= 2 && ev.id.size() <= 64
+        && ev.timestamp is string && ev.timestamp.size() >= 4 && ev.timestamp.size() <= 40
+        && ev.actorRole in ['Citizen', 'Operations Admin', 'Field Team', 'Authorized Verifier']
+        && ev.actorLabel is string && ev.actorLabel.size() >= 2 && ev.actorLabel.size() <= 80
+        && ev.action is string && ev.action.size() >= 2 && ev.action.size() <= 120
+        && ev.note is string && ev.note.size() >= 1 && ev.note.size() <= 400;
+    }
+
+    function isValidPublicFeedback(fb) {
       return fb is map
         && fb.keys().hasAll(['rating', 'submittedAt'])
-        && fb.keys().hasOnly(['rating', 'comment', 'submittedAt', 'authorUid'])
+        && fb.keys().hasOnly(['rating', 'comment', 'submittedAt'])
         && fb.rating is number && fb.rating >= 1 && fb.rating <= 5
-        && fb.submittedAt is string && fb.submittedAt.size() <= 40
-        && (!('comment' in fb) || (fb.comment is string && fb.comment.size() <= 300))
-        && (!('authorUid' in fb) || (fb.authorUid is string && fb.authorUid.size() <= 128));
+        && fb.submittedAt is string && fb.submittedAt.size() >= 4 && fb.submittedAt.size() <= 40
+        && (!('comment' in fb) || (fb.comment is string && fb.comment.size() <= 300));
     }
 
     function isValidAiTriageSummary(ai) {
@@ -100,37 +136,41 @@ service cloud.firestore {
         && ai.suggestedSeverity in ['critical', 'high', 'medium', 'low']
         && ai.isElectricalHazard is bool
         && ai.isBlurryOrUnclear is bool
-        && ai.safetyAdviceEn is string && ai.safetyAdviceEn.size() <= 500;
+        && ai.safetyAdviceEn is string && ai.safetyAdviceEn.size() <= 500
+        && (!('qualityWarning' in ai) || (ai.qualityWarning is string && ai.qualityWarning.size() <= 200))
+        && (!('confidence' in ai) || (ai.confidence in ['high', 'medium', 'low']))
+        && (!('safetyAdviceHi' in ai) || (ai.safetyAdviceHi is string && ai.safetyAdviceHi.size() <= 500))
+        && (!('analyzedAt' in ai) || (ai.analyzedAt is string && ai.analyzedAt.size() <= 40));
     }
 
-    function isValidReport(data) {
+    function isValidPublicReport(data) {
       return data.keys().hasAll([
-          'id', 'trackingCode', 'reporterUid', 'category', 'severity', 'status',
+          'id', 'trackingCode', 'category', 'severity', 'status',
           'state', 'city', 'zone', 'landmark', 'coordinates', 'description',
           'distanceObservedMeters', 'reportedAt', 'createdAt', 'updatedAt',
-          'timeline', 'citizenPiiProtected', 'isDemoData'
+          'publicTimeline', 'publicVisibilityApproved', 'citizenPiiProtected', 'isDemoData'
         ])
         && data.keys().hasOnly([
-          'id', 'trackingCode', 'reporterUid', 'category', 'severity', 'status',
+          'id', 'trackingCode', 'category', 'severity', 'status',
           'state', 'city', 'pinCode', 'zone', 'landmark', 'assetId', 'locationSource',
           'coordinates', 'description', 'distanceObservedMeters', 'beforePhoto', 'afterPhoto',
           'aiTriageSummary', 'categoryVerifiedBySolver', 'estimatedResolutionTime',
           'solverAdvisoryNote', 'duplicateConfirmations', 'slaDueAt', 'assignedTeamId',
-          'fieldChecklist', 'fieldNotes', 'verificationRecord', 'citizenFeedback',
-          'timeline', 'reportedAt', 'createdAt', 'updatedAt', 'citizenPiiProtected', 'isDemoData'
+          'fieldChecklist', 'verifiedAt', 'citizenFeedback', 'publicTimeline',
+          'reportedAt', 'createdAt', 'updatedAt', 'publicVisibilityApproved',
+          'citizenPiiProtected', 'isDemoData'
         ])
         && isValidId(data.id)
-        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32
-        && isValidId(data.reporterUid)
+        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32 && data.trackingCode.matches('^[A-Z0-9\\-]+$')
         && data.category in ['broken_wire', 'transformer_fault', 'waterlogging_electrical', 'exposed_sparking_cable', 'damaged_pole']
         && data.severity in ['critical', 'high', 'medium', 'low']
         && data.status in ['submitted', 'triaged', 'dispatched', 'field_cleared_pending_verification', 'resolved']
         && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
         && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
-        && (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 6))
+        && (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() == 6 && data.pinCode.matches('^[0-9]{6}$')))
         && data.zone is string && data.zone.size() >= 2 && data.zone.size() <= 120
         && data.landmark is string && data.landmark.size() >= 3 && data.landmark.size() <= 200
-        && (!('assetId' in data) || (data.assetId is string && data.assetId.size() <= 64))
+        && (!('assetId' in data) || (data.assetId is string && data.assetId.size() >= 1 && data.assetId.size() <= 64 && data.assetId.matches('^[A-Za-z0-9_\\-]+$')))
         && (!('locationSource' in data) || (data.locationSource in ['manual', 'pincode', 'gps', 'pilot_preset', 'qr_asset', 'whatsapp_bot']))
         && isValidCoordinates(data.coordinates)
         && data.description is string && data.description.size() >= 10 && data.description.size() <= 1000
@@ -143,35 +183,77 @@ service cloud.firestore {
         && (!('solverAdvisoryNote' in data) || (data.solverAdvisoryNote is string && data.solverAdvisoryNote.size() <= 400))
         && (!('duplicateConfirmations' in data) || (data.duplicateConfirmations is number && data.duplicateConfirmations >= 0 && data.duplicateConfirmations <= 10000))
         && (!('slaDueAt' in data) || (data.slaDueAt is string && data.slaDueAt.size() <= 40))
-        && (!('assignedTeamId' in data) || (data.assignedTeamId is string && data.assignedTeamId.size() <= 64))
+        && (!('assignedTeamId' in data) || (data.assignedTeamId is string && data.assignedTeamId.size() >= 2 && data.assignedTeamId.size() <= 64))
         && (!('fieldChecklist' in data) || isValidChecklist(data.fieldChecklist))
-        && (!('fieldNotes' in data) || (data.fieldNotes is string && data.fieldNotes.size() <= 600))
-        && (!('verificationRecord' in data) || isValidVerificationRecord(data.verificationRecord))
-        && (!('citizenFeedback' in data) || isValidCitizenFeedback(data.citizenFeedback))
-        && data.timeline is list && data.timeline.size() >= 1 && data.timeline.size() <= 30 && data.timeline[0] is map
-        && data.reportedAt is string && data.reportedAt.size() <= 40
+        && (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 40))
+        && (!('citizenFeedback' in data) || isValidPublicFeedback(data.citizenFeedback))
+        && data.publicTimeline is list && data.publicTimeline.size() >= 1 && data.publicTimeline.size() <= 30
+        && isValidPublicTimelineEvent(data.publicTimeline[0])
+        && isValidPublicTimelineEvent(data.publicTimeline[data.publicTimeline.size() - 1])
+        && data.reportedAt is string && data.reportedAt.size() >= 4 && data.reportedAt.size() <= 40
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
+        && data.publicVisibilityApproved is bool
         && data.citizenPiiProtected == true
         && data.isDemoData is bool;
     }
 
+    function isValidInternalVerification(vr) {
+      return vr is map
+        && vr.keys().hasAll(['verifierUid', 'verifierName', 'verifierBadgeId', 'verifiedAt', 'verificationNotes'])
+        && vr.keys().hasOnly(['verifierUid', 'verifierName', 'verifierBadgeId', 'verifiedAt', 'verificationNotes'])
+        && isValidId(vr.verifierUid)
+        && vr.verifierName is string && vr.verifierName.size() >= 2 && vr.verifierName.size() <= 100
+        && vr.verifierBadgeId is string && vr.verifierBadgeId.size() >= 3 && vr.verifierBadgeId.size() <= 40
+        && vr.verifiedAt is string && vr.verifiedAt.size() <= 40
+        && vr.verificationNotes is string && vr.verificationNotes.size() <= 500;
+    }
+
+    function isValidPrivateAuditMeta(meta) {
+      return meta is map
+        && meta.keys().hasAll(['intakeChannel'])
+        && meta.keys().hasOnly(['intakeChannel', 'createdByRole', 'lastUpdatedByUid', 'lastUpdatedAtIso'])
+        && meta.intakeChannel is string && meta.intakeChannel.size() >= 2 && meta.intakeChannel.size() <= 40
+        && (!('createdByRole' in meta) || (meta.createdByRole is string && meta.createdByRole.size() <= 40))
+        && (!('lastUpdatedByUid' in meta) || isValidId(meta.lastUpdatedByUid))
+        && (!('lastUpdatedAtIso' in meta) || (meta.lastUpdatedAtIso is string && meta.lastUpdatedAtIso.size() <= 40));
+    }
+
+    function isValidPrivateReport(data) {
+      return data.keys().hasAll(['reportId', 'trackingCode', 'reporterUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'reportId', 'trackingCode', 'reporterUid', 'maskedCallbackRef',
+          'assignedTeamId', 'internalFieldNotes', 'internalVerificationDetails',
+          'privateAuditMetadata', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.reportId)
+        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32 && data.trackingCode.matches('^[A-Z0-9\\-]+$')
+        && isValidId(data.reporterUid)
+        && (!('maskedCallbackRef' in data) || (data.maskedCallbackRef is string && data.maskedCallbackRef.size() <= 80))
+        && (!('assignedTeamId' in data) || (data.assignedTeamId is string && data.assignedTeamId.size() <= 64))
+        && (!('internalFieldNotes' in data) || (data.internalFieldNotes is string && data.internalFieldNotes.size() <= 600))
+        && (!('internalVerificationDetails' in data) || isValidInternalVerification(data.internalVerificationDetails))
+        && (!('privateAuditMetadata' in data) || isValidPrivateAuditMeta(data.privateAuditMetadata))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidNotification(data) {
       return data.keys().hasAll([
-          'id', 'reportId', 'authorUid', 'trackingCode', 'kind', 'title', 'message',
+          'id', 'reportId', 'trackingCode', 'kind', 'title', 'message',
           'category', 'severity', 'status', 'state', 'city', 'zone', 'landmark',
-          'safeDistanceMeters', 'citizenPiiProtected', 'createdAt', 'createdAtIso'
+          'safeDistanceMeters', 'publicSafetyApproved', 'citizenPiiProtected', 'createdAt', 'createdAtIso'
         ])
         && data.keys().hasOnly([
-          'id', 'reportId', 'authorUid', 'trackingCode', 'kind', 'title', 'message',
+          'id', 'reportId', 'trackingCode', 'kind', 'title', 'message',
           'category', 'categoryVerifiedBySolver', 'severity', 'status', 'state', 'city',
           'zone', 'landmark', 'safeDistanceMeters', 'estimatedResolutionTime',
-          'hazardPhoto', 'proofPhoto', 'citizenPiiProtected', 'createdAt', 'createdAtIso'
+          'hazardPhoto', 'proofPhoto', 'publicSafetyApproved', 'citizenPiiProtected',
+          'createdAt', 'createdAtIso'
         ])
         && isValidId(data.id)
         && isValidId(data.reportId)
-        && isValidId(data.authorUid)
-        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32
+        && data.trackingCode is string && data.trackingCode.size() >= 6 && data.trackingCode.size() <= 32 && data.trackingCode.matches('^[A-Z0-9\\-]+$')
         && data.kind in ['hazard_reported', 'crew_eta_update', 'field_cleared', 'problem_solved']
         && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
         && data.message is string && data.message.size() >= 5 && data.message.size() <= 600
@@ -187,6 +269,7 @@ service cloud.firestore {
         && (!('estimatedResolutionTime' in data) || (data.estimatedResolutionTime is string && data.estimatedResolutionTime.size() <= 80))
         && (!('hazardPhoto' in data) || isValidEvidencePhoto(data.hazardPhoto))
         && (!('proofPhoto' in data) || isValidEvidencePhoto(data.proofPhoto))
+        && data.publicSafetyApproved is bool
         && data.citizenPiiProtected == true
         && data.createdAt is timestamp
         && data.createdAtIso is string && data.createdAtIso.size() <= 40;
@@ -217,10 +300,9 @@ service cloud.firestore {
     }
 
     function isValidAsset(data) {
-      return data.keys().hasAll(['assetId', 'ownerUid', 'assetType', 'city', 'zone', 'landmark', 'lat', 'lng', 'faultCount', 'citizenPiiProtected', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['assetId', 'ownerUid', 'assetType', 'city', 'zone', 'landmark', 'lat', 'lng', 'faultCount', 'citizenPiiProtected', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['assetId', 'assetType', 'city', 'zone', 'landmark', 'lat', 'lng', 'faultCount', 'citizenPiiProtected', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['assetId', 'assetType', 'city', 'zone', 'landmark', 'lat', 'lng', 'faultCount', 'citizenPiiProtected', 'createdAt', 'updatedAt'])
         && isValidId(data.assetId)
-        && isValidId(data.ownerUid)
         && data.assetType in ['pole', 'transformer', 'feeder_pillar', 'streetlight']
         && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
         && data.zone is string && data.zone.size() >= 2 && data.zone.size() <= 120
@@ -233,61 +315,96 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // 1. Reports Collection (Public PII-Free Hazard Feed + Tiered RBAC Writes)
-    match /reports/{reportId} {
-      allow get: if isValidId(reportId) && existing().citizenPiiProtected == true;
-      allow list: if resource.data.citizenPiiProtected == true;
+    // 1A. Public Reports Collection (Strictly PII-Free Public Feed + State Machine Guards)
+    match /public_reports/{reportId} {
+      allow get: if isValidId(reportId)
+        && ((existing().publicVisibilityApproved == true && existing().citizenPiiProtected == true) || isAdmin());
+      allow list: if (resource.data.publicVisibilityApproved == true && resource.data.citizenPiiProtected == true)
+        || isStaffForList();
 
       allow create: if isVerifiedUser()
         && isValidId(reportId)
-        && isValidReport(incoming())
+        && isValidPublicReport(incoming())
         && incoming().id == reportId
-        && incoming().reporterUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (incoming().status == 'submitted' || isAdmin());
+        && (
+          isAdmin()
+          || (
+            incoming().status == 'submitted'
+            && incoming().isDemoData == false
+            && incoming().publicVisibilityApproved == true
+            && !('assignedTeamId' in incoming())
+            && !('fieldChecklist' in incoming())
+            && !('afterPhoto' in incoming())
+            && !('verifiedAt' in incoming())
+            && !('citizenFeedback' in incoming())
+          )
+        );
 
       allow update: if isVerifiedUser()
         && isValidId(reportId)
-        && isValidReport(incoming())
+        && isValidPublicReport(incoming())
         && incoming().id == existing().id
-        && incoming().reporterUid == existing().reporterUid
+        && incoming().trackingCode == existing().trackingCode
+        && incoming().reportedAt == existing().reportedAt
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Admin full operations override
+          // Tier 1: Operations Admin Override
           isAdmin()
           || (
-            // Non-admin actions only while not yet resolved, except citizen feedback
-            existing().status != 'resolved' && (
+            // Non-admin modifications are locked once status == 'resolved'
+            existing().status != 'resolved'
+            && incoming().publicVisibilityApproved == existing().publicVisibilityApproved
+            && incoming().isDemoData == existing().isDemoData
+            && (
               // Action A: Citizen +1 Duplicate Sighting Confirmation
               (
-                incoming().diff(existing()).affectedKeys().hasOnly(['duplicateConfirmations', 'timeline', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['duplicateConfirmations', 'publicTimeline', 'updatedAt'])
                 && incoming().duplicateConfirmations == (('duplicateConfirmations' in existing() ? existing().duplicateConfirmations : 0) + 1)
+                && incoming().publicTimeline.size() == existing().publicTimeline.size() + 1
               )
               ||
-              // Action B: Field Team assessment & clearance (cannot resolve directly!)
+              // Action B1: Field Team Solver Category & ETA Assessment (cannot jump to resolved or reassign arbitrarily)
               (
                 isFieldTeam()
-                && incoming().status != 'resolved'
+                && existing().status in ['submitted', 'triaged', 'dispatched']
+                && incoming().status == existing().status
                 && incoming().diff(existing()).affectedKeys().hasOnly([
                   'category', 'categoryVerifiedBySolver', 'estimatedResolutionTime',
-                  'solverAdvisoryNote', 'assignedTeamId', 'status', 'fieldChecklist',
-                  'fieldNotes', 'afterPhoto', 'timeline', 'updatedAt'
+                  'solverAdvisoryNote', 'publicTimeline', 'updatedAt'
                 ])
               )
               ||
-              // Action C: Authorized Verifier closing cleared report
+              // Action B2: Field Team Clearance Submission (requires complete 4-item checklist + afterPhoto; cannot resolve directly)
+              (
+                isFieldTeam()
+                && existing().status in ['submitted', 'triaged', 'dispatched']
+                && incoming().status == 'field_cleared_pending_verification'
+                && 'fieldChecklist' in incoming()
+                && isAllChecklistConfirmed(incoming().fieldChecklist)
+                && 'afterPhoto' in incoming()
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'assignedTeamId', 'status', 'fieldChecklist', 'afterPhoto', 'publicTimeline', 'updatedAt'
+                ])
+              )
+              ||
+              // Action C: Authorized Verifier Final Resolution Gate
               (
                 isVerifier()
                 && existing().status == 'field_cleared_pending_verification'
                 && incoming().status == 'resolved'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'verificationRecord', 'timeline', 'updatedAt'])
+                && 'fieldChecklist' in existing()
+                && isAllChecklistConfirmed(existing().fieldChecklist)
+                && 'afterPhoto' in existing()
+                && 'verifiedAt' in incoming()
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'verifiedAt', 'publicTimeline', 'updatedAt'])
               )
             )
           )
           ||
-          // Action D: Citizen post-resolution feedback ("Fix sahi laga?")
+          // Action D: Citizen Post-Resolution Feedback (single submission, anonymized on public doc)
           (
             existing().status == 'resolved'
             && !('citizenFeedback' in existing())
@@ -298,26 +415,102 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(reportId);
     }
 
-    // 2. Local Area Notifications Collection (PII-Free Neighborhood Alerts)
+    // 1B. Private Reports Collection (1:1 Mapping for Reporter UID, Callback Ref, Verifier Identity & Field Notes)
+    match /private_reports/{reportId} {
+      allow get: if isValidId(reportId)
+        && isVerifiedUser()
+        && (existing().reporterUid == request.auth.uid || isFieldTeam() || isVerifier() || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.reporterUid == request.auth.uid || isStaffForList());
+
+      allow create: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidPrivateReport(incoming())
+        && incoming().reportId == reportId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().reporterUid == request.auth.uid || isAdmin())
+        && (
+          exists(/databases/$(database)/documents/public_reports/$(reportId))
+          || existsAfter(/databases/$(database)/documents/public_reports/$(reportId))
+        )
+        && (
+          isAdmin()
+          || (
+            !('internalVerificationDetails' in incoming())
+            && !('internalFieldNotes' in incoming())
+            && !('assignedTeamId' in incoming())
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidPrivateReport(incoming())
+        && incoming().reportId == existing().reportId
+        && incoming().trackingCode == existing().trackingCode
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isFieldTeam()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'assignedTeamId', 'internalFieldNotes', 'privateAuditMetadata', 'updatedAt'
+            ])
+          )
+          || (
+            isVerifier()
+            && 'internalVerificationDetails' in incoming()
+            && incoming().internalVerificationDetails.verifierUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'internalVerificationDetails', 'privateAuditMetadata', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // 2. Local Area Notifications Collection (Public Safety Alerts Only — Zero Author/Reporter UID)
     match /notifications/{notifId} {
-      allow get: if isValidId(notifId) && existing().citizenPiiProtected == true;
-      allow list: if resource.data.citizenPiiProtected == true;
+      allow get: if isValidId(notifId)
+        && ((existing().publicSafetyApproved == true && existing().citizenPiiProtected == true) || isAdmin());
+      allow list: if (resource.data.publicSafetyApproved == true && resource.data.citizenPiiProtected == true)
+        || isStaffForList();
 
       allow create: if isVerifiedUser()
         && isValidId(notifId)
         && isValidNotification(incoming())
         && incoming().id == notifId
-        && incoming().authorUid == request.auth.uid
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/reports/$(incoming().reportId));
+        && incoming().publicSafetyApproved == true
+        && (
+          exists(/databases/$(database)/documents/public_reports/$(incoming().reportId))
+          || existsAfter(/databases/$(database)/documents/public_reports/$(incoming().reportId))
+        )
+        && (
+          isAdmin()
+          || (
+            incoming().kind == 'hazard_reported'
+            && incoming().status == 'submitted'
+            && (
+              (exists(/databases/$(database)/documents/private_reports/$(incoming().reportId))
+                && get(/databases/$(database)/documents/private_reports/$(incoming().reportId)).data.reporterUid == request.auth.uid)
+              || getAfter(/databases/$(database)/documents/private_reports/$(incoming().reportId)).data.reporterUid == request.auth.uid
+            )
+          )
+          || (isFieldTeam() && incoming().kind in ['crew_eta_update', 'field_cleared'])
+          || (isVerifier() && incoming().kind == 'problem_solved' && incoming().status == 'resolved')
+        );
 
       allow update, delete: if isAdmin() && isValidId(notifId);
     }
 
-    // 3. RBAC Roles Collection (Strictly Owner Read or Admin Read/Write)
+    // 3. RBAC Roles Collection (Anti-Self-Escalation + Owner/Admin Read)
     match /roles/{userId} {
-      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
-      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isBootstrapAdmin());
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isStaffForList());
 
       allow create: if isVerifiedUser()
         && isValidId(userId)
@@ -327,7 +520,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin()
-          || (request.auth.uid == userId && incoming().role == 'citizen')
+          || (
+            request.auth.uid == userId
+            && incoming().role == 'citizen'
+            && (!('assignedUnitId' in incoming()) || incoming().assignedUnitId == '')
+            && (!('badgeId' in incoming()) || incoming().badgeId == 'CIT-VERIFIED')
+          )
         );
 
       allow update: if isAdmin()
@@ -343,7 +541,7 @@ service cloud.firestore {
     // 4. Area Alert Subscriptions (Strictly Owner-Private)
     match /subscriptions/{userId} {
       allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
-      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || isCustomAdmin() || isBootstrapAdmin());
 
       allow create: if isVerifiedUser()
         && isValidId(userId)
@@ -365,7 +563,7 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
     }
 
-    // 5. QR-Tagged Pole & Transformer Assets (Public Read, Verified Update)
+    // 5. QR-Tagged Pole & Transformer Assets (PII-Free Public Infrastructure Counters)
     match /assets/{assetId} {
       allow get: if isValidId(assetId) && existing().citizenPiiProtected == true;
       allow list: if resource.data.citizenPiiProtected == true;
@@ -374,15 +572,14 @@ service cloud.firestore {
         && isValidId(assetId)
         && isValidAsset(incoming())
         && incoming().assetId == assetId
-        && incoming().ownerUid == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isFieldTeam() || incoming().faultCount <= 1);
 
       allow update: if isVerifiedUser()
         && isValidId(assetId)
         && isValidAsset(incoming())
         && incoming().assetId == existing().assetId
-        && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
@@ -394,6 +591,16 @@ service cloud.firestore {
         );
 
       allow delete: if isAdmin() && isValidId(assetId);
+    }
+
+    // 6. Legacy Reports Collection (Read-Restricted During Non-Destructive Migration to Split Schema)
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId)
+        && isVerifiedUser()
+        && (existing().reporterUid == request.auth.uid || isFieldTeam() || isVerifier() || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.reporterUid == request.auth.uid || isStaffForList());
+      allow create, update, delete: if isAdmin() && isValidId(reportId);
     }
   }
 }

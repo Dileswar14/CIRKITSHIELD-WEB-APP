@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Clock,
+  RefreshCw,
   Search,
   Send,
   ShieldCheck,
@@ -90,6 +91,7 @@ export function TrackPage() {
     lastCreatedTrackingCode,
     openAlertBox,
     submitCitizenFeedback,
+    retryReportSync,
   } = useReports();
 
   const initialQuery =
@@ -99,6 +101,7 @@ export function TrackPage() {
   const [rating, setRating] = useState<number>(5);
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+  const [retryingSync, setRetryingSync] = useState(false);
 
   useEffect(() => {
     if (navState.trackingCode) {
@@ -275,6 +278,55 @@ export function TrackPage() {
               </button>
             </div>
           </div>
+
+          {(matchedReport.syncStatus === 'failed' ||
+            matchedReport.syncStatus === 'queued_offline' ||
+            (matchedReport.syncStatus === 'pending' &&
+              matchedReport.syncTarget === 'server_intake')) && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                matchedReport.syncStatus === 'failed'
+                  ? 'bg-[#FF6500]/10 border-[#FF6500]/40 text-[#011C4A] dark:text-orange-100'
+                  : matchedReport.syncStatus === 'queued_offline'
+                    ? 'bg-amber-50 dark:bg-[#261906] border-amber-300 dark:border-[#FF9C00]/40 text-amber-950 dark:text-amber-100'
+                    : 'bg-blue-50 dark:bg-[#0A2252] border-blue-200 dark:border-[#0064FE]/40 text-[#011C4A] dark:text-blue-100'
+              }`}
+            >
+              <div>
+                <span className="font-bold">
+                  Cloud Sync ({matchedReport.syncStatus}):{' '}
+                </span>
+                {matchedReport.syncStatus === 'failed'
+                  ? matchedReport.syncError || 'Cloud synchronization failed and awaits retry.'
+                  : matchedReport.syncStatus === 'queued_offline'
+                    ? 'Saved offline locally and waiting for connection to sync.'
+                    : 'Validated and stored on server public intake (/api/reports/public); Firestore Admin persistence is not yet enabled.'}
+              </div>
+              {(matchedReport.syncStatus === 'failed' ||
+                matchedReport.syncStatus === 'queued_offline') && (
+                <button
+                  type="button"
+                  disabled={retryingSync}
+                  onClick={async () => {
+                    setRetryingSync(true);
+                    const res = await retryReportSync(matchedReport.id);
+                    if (res.report && res.report.trackingCode !== searchedCode) {
+                      setQuery(res.report.trackingCode);
+                      setSearchedCode(res.report.trackingCode);
+                    }
+                    setRetryingSync(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0064FE] hover:bg-[#0052D4] text-white font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${retryingSync ? 'animate-spin' : ''}`}
+                  />
+                  <span>{retryingSync ? 'Retrying...' : 'Retry Sync'}</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* 5-Stage Progress Cards */}
           <div className="space-y-3">

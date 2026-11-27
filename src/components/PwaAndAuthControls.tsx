@@ -91,7 +91,14 @@ export function PwaInstallButton() {
 
 export function OfflineSyncBanner() {
   const { t } = useLanguage();
-  const { offlineQueueCount, flushOfflineQueue, cloudConnected } = useReports();
+  const {
+    reports,
+    offlineQueueCount,
+    failedSyncCount,
+    flushOfflineQueue,
+    retryReportSync,
+    cloudConnected,
+  } = useReports();
   const [online, setOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -108,7 +115,21 @@ export function OfflineSyncBanner() {
     };
   }, []);
 
-  if (online && offlineQueueCount === 0) return null;
+  const totalPendingCount = Math.max(offlineQueueCount, failedSyncCount);
+  if (online && totalPendingCount === 0) return null;
+
+  const handleSyncAll = async () => {
+    setSyncing(true);
+    try {
+      await flushOfflineQueue();
+      const remainingFailed = reports.filter((r) => r.syncStatus === 'failed');
+      for (const rep of remainingFailed) {
+        await retryReportSync(rep.id);
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   return (
     <div
@@ -116,7 +137,9 @@ export function OfflineSyncBanner() {
       className={`border-b px-4 py-2 text-xs font-medium flex flex-wrap items-center justify-center gap-3 ${
         !online
           ? 'bg-amber-50 dark:bg-[#261906] border-amber-200 dark:border-[#FF9C00]/40 text-amber-900 dark:text-amber-200'
-          : 'bg-blue-50 dark:bg-[#0A2252] border-blue-200 dark:border-[#0064FE]/40 text-[#011C4A] dark:text-blue-100'
+          : failedSyncCount > 0
+            ? 'bg-orange-50 dark:bg-[#261206] border-orange-200 dark:border-[#FF6500]/40 text-[#011C4A] dark:text-orange-100'
+            : 'bg-blue-50 dark:bg-[#0A2252] border-blue-200 dark:border-[#0064FE]/40 text-[#011C4A] dark:text-blue-100'
       }`}
     >
       {!online ? (
@@ -124,8 +147,8 @@ export function OfflineSyncBanner() {
           <CloudOff className="w-4 h-4 text-[#FF6500]" />
           <span>
             {t(
-              `Offline Field Mode active. ${offlineQueueCount} queued action(s) will sync automatically when signal returns.`,
-              `ऑफ़लाइन फ़ील्ड मोड चालू है। इंटरनेट वापस आने पर ${offlineQueueCount} कार्य अपने-आप सिंक हो जाएँगे।`
+              `Offline Field Mode active. ${totalPendingCount} queued report(s) will sync automatically when signal returns.`,
+              `ऑफ़लाइन फ़ील्ड मोड चालू है। इंटरनेट वापस आने पर ${totalPendingCount} रिपोर्ट अपने-आप सिंक हो जाएँगी।`
             )}
           </span>
         </>
@@ -133,19 +156,20 @@ export function OfflineSyncBanner() {
         <>
           <Wifi className="w-4 h-4 text-[#0064FE]" />
           <span>
-            {t(
-              `${offlineQueueCount} queued offline submission(s) ready to sync${cloudConnected ? ' to Firestore' : ''}.`,
-              `${offlineQueueCount} ऑफ़लाइन रिपोर्ट सिंक के लिए तैयार हैं।`
-            )}
+            {failedSyncCount > 0
+              ? t(
+                  `${totalPendingCount} report(s) pending cloud synchronization${cloudConnected ? ' (Firestore / Intake)' : ''}.`,
+                  `${totalPendingCount} रिपोर्ट क्लाउड सिंक के लिए लंबित हैं।`
+                )
+              : t(
+                  `${offlineQueueCount} queued offline submission(s) ready to sync${cloudConnected ? ' to Firestore' : ''}.`,
+                  `${offlineQueueCount} ऑफ़लाइन रिपोर्ट सिंक के लिए तैयार हैं।`
+                )}
           </span>
           <button
             type="button"
             disabled={syncing}
-            onClick={async () => {
-              setSyncing(true);
-              await flushOfflineQueue();
-              setSyncing(false);
-            }}
+            onClick={() => void handleSyncAll()}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0064FE] text-white font-semibold cursor-pointer disabled:opacity-60"
           >
             <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin' : ''}`} />
